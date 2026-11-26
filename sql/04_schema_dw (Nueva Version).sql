@@ -28,11 +28,11 @@ GO
 -- 1. TABLAS DIMENSIONALES (DIMENSIONES)
 -- -----------------------------------------------------------------------------
 
--- Dimensión Cliente
+-- Dimensión Cliente (tipo_cliente viene de Cat_Cliente, sin valor por defecto)
 CREATE TABLE DIM_CLIENTE (
     id_cliente INT IDENTITY(1,1) PRIMARY KEY,
     nombre_razon_social VARCHAR(100) NOT NULL,
-    tipo_cliente VARCHAR(30) NOT NULL DEFAULT 'Mayorista'
+    tipo_cliente VARCHAR(30) NOT NULL
 )
 GO
 
@@ -75,23 +75,41 @@ CREATE TABLE DIM_UBICACION (
 GO
 
 -- -----------------------------------------------------------------------------
--- 2. TABLA DE HECHOS 
+-- 2. TABLA DE HECHOS (solo monto_total)
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE FACT_VENTAS (
     id_hecho_venta INT IDENTITY(1,1) PRIMARY KEY,
-    
+
     -- Claves Foráneas (Relaciones con el Modelo Estrella)
     id_tiempo INT NOT NULL FOREIGN KEY REFERENCES DIM_TIEMPO(id_tiempo),
     id_ubicacion INT NOT NULL FOREIGN KEY REFERENCES DIM_UBICACION(id_ubicacion),
     id_palta INT NOT NULL FOREIGN KEY REFERENCES DIM_PALTA(id_palta),
     id_lote INT NULL FOREIGN KEY REFERENCES DIM_LOTE(id_lote),
     id_cliente INT NULL FOREIGN KEY REFERENCES DIM_CLIENTE(id_cliente),
-    
+
     -- Métricas y Hechos Cuantitativos
     kilos_vendidos DECIMAL(8,2) NOT NULL CHECK (kilos_vendidos > 0.00),
-    monto_subtotal DECIMAL(18,2) NULL CHECK (monto_subtotal >= 0.00),
-    monto_descuento DECIMAL(18,2) NULL DEFAULT 0.00,
     monto_total DECIMAL(10,2) NOT NULL CHECK (monto_total >= 0.00)
 )
 GO
+-- -----------------------------------------------------------------------------
+-- 3. TABLA DE HECHOS DE LOGÍSTICA (costos de flete y estiba por lote)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE FACT_LOGISTICA (
+    id_hecho_logistica INT IDENTITY(1,1) PRIMARY KEY,
+
+    -- Claves Foráneas (reusan dimensiones que YA existen)
+    id_tiempo INT NOT NULL FOREIGN KEY REFERENCES DIM_TIEMPO(id_tiempo),  -- fecha de acopio
+    id_lote INT NOT NULL FOREIGN KEY REFERENCES DIM_LOTE(id_lote),
+
+    -- Métricas y Hechos Cuantitativos
+    total_jabas INT NOT NULL CHECK (total_jabas > 0),
+    kilos_acopiados DECIMAL(12,2) NOT NULL CHECK (kilos_acopiados >= 0.00),
+    monto_flete DECIMAL(12,2) NOT NULL DEFAULT 0.00 CHECK (monto_flete >= 0.00),
+    monto_estiba DECIMAL(12,2) NOT NULL DEFAULT 0.00 CHECK (monto_estiba >= 0.00),
+    monto_logistico_total AS (monto_flete + monto_estiba) PERSISTED,
+
+    CONSTRAINT UQ_FACT_LOGISTICA_lote UNIQUE (id_lote)  -- un lote = una fila
+)

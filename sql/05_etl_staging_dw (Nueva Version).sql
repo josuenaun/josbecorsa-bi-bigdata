@@ -2,8 +2,10 @@
 -- UNIVERSIDAD PRIVADA DEL NORTE
 -- CURSO: Base de Datos Avanzadas y Big Data (ISOF1304)
 -- PROYECTO: Sistema de Gestión de Datos - JOSBECORSA (RUC 20612766135)
--- ARCHIVO: sql/05_etl_staging_dw.sql (ACTUALIZADO)
--- DESCRIPCIÓN: Script ETL Completo con carga de Lotes, Clientes y Colores reales.
+-- ARCHIVO: sql/05_etl_staging_dw.sql
+-- DESCRIPCIÓN: ETL completo OLTP -> DW. El tipo de cliente se toma de Cat_Cliente
+--              (cargada desde el Excel); FACT_VENTAS solo maneja monto_total.
+-- NOTA: este mismo contenido va dentro de la tarea SQL_Cargar_Data_Warehouse del SSIS.
 -- =============================================================================
 
 USE JOSBECORSA_DW
@@ -13,8 +15,8 @@ GO
 -- PASO 1: CREACIÓN DEL PROCEDIMIENTO ALMACENADO PARA POBLAR DIM_TIEMPO
 -- -----------------------------------------------------------------------------
 CREATE OR ALTER PROCEDURE usp_Poblar_Dim_Tiempo
-    @p_anio_inicio INT = 2025,
-    @p_anio_fin INT = 2027
+    @p_anio_inicio INT = 2024,
+    @p_anio_fin INT = 2026
 AS
 BEGIN
     SET NOCOUNT ON
@@ -41,7 +43,7 @@ GO
 -- -----------------------------------------------------------------------------
 -- PASO 2: EJECUCIÓN DEL CALENDARIO ANALÍTICO
 -- -----------------------------------------------------------------------------
-EXEC usp_Poblar_Dim_Tiempo @p_anio_inicio = 2025, @p_anio_fin = 2027
+EXEC usp_Poblar_Dim_Tiempo @p_anio_inicio = 2024, @p_anio_fin = 2026
 GO
 
 -- -----------------------------------------------------------------------------
@@ -57,17 +59,28 @@ WHERE NOT EXISTS (
 )
 GO
 
--- 3.2 Carga Dimensión Cliente (NUEVO: Faltaba en el script original)
+-- 3.2 Carga Dimensión Cliente (tipo real desde Cat_Cliente)
 INSERT INTO DIM_CLIENTE (nombre_razon_social, tipo_cliente)
-SELECT DISTINCT cliente_nombre, 'Mayorista'
-FROM JOSBECORSA_OLTP.dbo.Venta_Puesto
-WHERE cliente_nombre IS NOT NULL
+SELECT DISTINCT vp.cliente_nombre, ISNULL(cc.tipo_cliente, 'Sin clasificar')
+FROM JOSBECORSA_OLTP.dbo.Venta_Puesto vp
+LEFT JOIN JOSBECORSA_OLTP.dbo.Cat_Cliente cc
+       ON cc.nombre_razon_social = vp.cliente_nombre
+WHERE vp.cliente_nombre IS NOT NULL
   AND NOT EXISTS (
-      SELECT 1 FROM DIM_CLIENTE dc WHERE dc.nombre_razon_social = JOSBECORSA_OLTP.dbo.Venta_Puesto.cliente_nombre
+      SELECT 1 FROM DIM_CLIENTE dc WHERE dc.nombre_razon_social = vp.cliente_nombre
   )
 GO
 
--- 3.3 Carga Dimensión Lote (NUEVO: Faltaba en el script original)
+-- 3.2b Sincroniza el tipo de clientes ya existentes en el DW
+UPDATE dc
+SET dc.tipo_cliente = cc.tipo_cliente
+FROM DIM_CLIENTE dc
+INNER JOIN JOSBECORSA_OLTP.dbo.Cat_Cliente cc
+        ON cc.nombre_razon_social = dc.nombre_razon_social
+WHERE dc.tipo_cliente <> cc.tipo_cliente
+GO
+
+-- 3.3 Carga Dimensión Lote
 INSERT INTO DIM_LOTE (codigo_lote, origen_provincia, costo_logistico_estimado)
 SELECT 
     l.codigo_lote, 
@@ -79,7 +92,7 @@ WHERE NOT EXISTS (
 )
 GO
 
--- 3.4 Carga Dimensión Palta (CORREGIDO: Obtiene el color real de las jabas en lugar de 'N/A')
+-- 3.4 Carga Dimensión Palta (color real de las jabas)
 INSERT INTO DIM_PALTA (variedad_palta, calidad_palta, codigo_color_jaba)
 SELECT DISTINCT 
     v.nombre_variedad, 
@@ -97,12 +110,11 @@ WHERE NOT EXISTS (
 GO
 
 -- -----------------------------------------------------------------------------
--- PASO 4: CARGA INCREMENTAL A LA TABLA DE HECHOS (FACT_VENTAS)
+-- PASO 4: CARGA INCREMENTAL A LA TABLA DE HECHOS (FACT_VENTAS, solo monto_total)
 -- -----------------------------------------------------------------------------
--- CORREGIDO: Se agregaron los cruces para Cliente y Lote y se insertan sus IDs para evitar NULLs
 INSERT INTO FACT_VENTAS (
-    id_tiempo, id_ubicacion, id_palta, id_lote, id_cliente, 
-    kilos_vendidos, monto_subtotal, monto_descuento, monto_total
+    id_tiempo, id_ubicacion, id_palta, id_lote, id_cliente,
+    kilos_vendidos, monto_total
 )
 SELECT 
     CAST(CONVERT(VARCHAR(8), vp.fecha_venta, 112) AS INT) AS id_tiempo,
@@ -111,8 +123,6 @@ SELECT
     dl.id_lote,
     dc.id_cliente,
     dvk.peso_vendido_kg,
-    dvk.subtotal AS monto_subtotal,
-    0.00 AS monto_descuento,
     dvk.subtotal AS monto_total
 FROM JOSBECORSA_OLTP.dbo.Venta_Puesto vp
 INNER JOIN JOSBECORSA_OLTP.dbo.Detalle_Venta_Kilo dvk ON vp.id_venta = dvk.id_venta
@@ -134,5 +144,38 @@ WHERE NOT EXISTS (
       AND ISNULL(f.id_lote, 0) = ISNULL(dl.id_lote, 0)
       AND f.id_cliente = dc.id_cliente
       AND f.kilos_vendidos = dvk.peso_vendido_kg
+)
+GO
+
+-- #############################################################################
+-- [NUEVO] INICIO - PASO 5: CARGA DE FACT_LOGISTICA (una fila por lote)
+-- Debe ir DESPUÉS del 3.3 (DIM_LOTE), porque usa sus IDs.
+-- #############################################################################
+INSERT INTO FACT_LOGISTICA (
+    id_tiempo, id_lote, total_jabas, kilos_acopiados, monto_flete, monto_estiba
+)
+SELECT
+    CAST(CONVERT(VARCHAR(8), la.fecha_acopio, 112) AS INT) AS id_tiempo,
+    dl.id_lote,
+    la.total_jabas_recibidas,
+    ISNULL(j.kilos, 0.00),
+    ISNULL(t.flete, 0.00),
+    ISNULL(e.estiba, 0.00)
+FROM JOSBECORSA_OLTP.dbo.Lote_Acopio la
+INNER JOIN DIM_LOTE dl ON dl.codigo_lote = la.codigo_lote
+LEFT JOIN (
+    SELECT id_lote, SUM(peso_bruto_kg) AS kilos
+    FROM JOSBECORSA_OLTP.dbo.Detalle_Jaba GROUP BY id_lote
+) j ON j.id_lote = la.id_lote
+LEFT JOIN (
+    SELECT id_lote, SUM(monto_flete) AS flete
+    FROM JOSBECORSA_OLTP.dbo.Pago_Transportista GROUP BY id_lote
+) t ON t.id_lote = la.id_lote
+LEFT JOIN (
+    SELECT id_lote, SUM(monto_total) AS estiba
+    FROM JOSBECORSA_OLTP.dbo.Pago_Estibador GROUP BY id_lote
+) e ON e.id_lote = la.id_lote
+WHERE NOT EXISTS (
+    SELECT 1 FROM FACT_LOGISTICA f WHERE f.id_lote = dl.id_lote
 )
 GO
